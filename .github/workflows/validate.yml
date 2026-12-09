@@ -1,0 +1,45 @@
+name: Перевірка внеску
+on:
+  pull_request_target:
+    paths: ["contrib/**"]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      # валідатор беремо з main (не з PR), дані — з PR; код із PR не виконується
+      - uses: actions/checkout@v4
+        with: { path: base }
+      - uses: actions/checkout@v4
+        with: { ref: "${{ github.event.pull_request.head.sha }}", repository: "${{ github.event.pull_request.head.repo.full_name }}", path: pr, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Змінені теки
+        id: ch
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate -q '.[].filename' > files.txt
+          if grep -vE '^contrib/[^/]+/[^/]+/[^/]+\.(jsonl|json)$' files.txt; then echo "bad=1" >> $GITHUB_OUTPUT; fi
+          # лише безпечні імена тек (без пробілів і спецсимволів), список — у файл, не в shell
+          grep -E '^contrib/[^/[:space:]$`;&|<>()\\"'"'"']+/[^/[:space:]$`;&|<>()\\"'"'"']+/[^/]+\.(jsonl|json)$' files.txt | sed -E 's#/[^/]+$##' | sort -u | sed 's#^#pr/#' > dirs.txt || true
+      - name: validate.py
+        id: v
+        env: { PR: "${{ github.event.pull_request.number }}" }
+        run: |
+          set +e
+          if [ -s dirs.txt ]; then
+            tr '\n' '\0' < dirs.txt | xargs -0 sh -c 'python3 base/validate.py "$@" --known base/contrib --sample 5 --seed "$PR" --links 5 --public --report report.md' _
+            echo "rc=$?" >> "$GITHUB_OUTPUT"
+          else
+            echo "Немає файлів у contrib/<область>/<автор>/" > report.md
+            echo "rc=1" >> "$GITHUB_OUTPUT"
+          fi
+          [ "${{ steps.ch.outputs.bad }}" = "1" ] && printf '\n**PR змінює файли поза contrib/<область>/<автор>/ — так не можна.**\n' >> report.md
+          true
+      - name: Звіт у PR
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh pr comment ${{ github.event.pull_request.number }} -R ${{ github.repository }} --body-file report.md --edit-last || gh pr comment ${{ github.event.pull_request.number }} -R ${{ github.repository }} --body-file report.md
+      - name: Результат
+        run: '[ "${{ steps.v.outputs.rc }}" = "0" ] && [ "${{ steps.ch.outputs.bad }}" != "1" ]'
